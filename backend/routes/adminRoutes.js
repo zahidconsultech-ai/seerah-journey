@@ -1,16 +1,17 @@
 import express from 'express';
-import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
 import csvParser from 'csv-parser';
 import XLSX from 'xlsx';
 import User from '../models/User.js';
 import Chapter from '../models/Chapter.js';
 import MCQ from '../models/MCQ.js';
 import PdfBook from '../models/PdfBook.js';
+import PdfFile from '../models/PdfFile.js';
 import WeeklyWinner from '../models/WeeklyWinner.js';
 import { protect, adminOnly } from '../middleware/auth.js';
-import { uploadPdf, uploadSpreadsheet, pdfUploadDir } from '../middleware/upload.js';
-import { extractTextFromPdf, chunkText } from '../services/pdfService.js';
+import { uploadPdf, uploadSpreadsheet } from '../middleware/upload.js';
+import { extractTextFromPdfBuffer, chunkText } from '../services/pdfService.js';
 import { generateBilingualMcqsFromChunk } from '../services/geminiService.js';
 
 const router = express.Router();
@@ -262,13 +263,12 @@ router.post('/reset-weekly-xp', async (_req, res) => {
 
 router.post('/books', uploadPdf.single('pdf'), async (req, res) => {
   try {
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return res.status(400).json({ message: 'Please upload a PDF file.' });
     }
 
     const { chapterId, titleEn, titleUr, descriptionEn, descriptionUr } = req.body;
     if (!chapterId || !titleEn || !titleUr) {
-      fs.unlinkSync(req.file.path);
       return res
         .status(400)
         .json({ message: 'Chapter, English title, and Urdu title are required.' });
@@ -276,35 +276,44 @@ router.post('/books', uploadPdf.single('pdf'), async (req, res) => {
 
     const chapter = await Chapter.findById(chapterId);
     if (!chapter) {
-      fs.unlinkSync(req.file.path);
       return res.status(404).json({ message: 'Selected chapter not found.' });
     }
 
     let extractedLength = 0;
     let pageCount = 0;
     try {
-      const parsed = await extractTextFromPdf(req.file.path);
+      const parsed = await extractTextFromPdfBuffer(req.file.buffer);
       extractedLength = parsed.text.length;
       pageCount = parsed.numpages;
     } catch {
       // Allow storing PDF even if scanned/image-only
     }
 
-    const book = await PdfBook.create({
+    const safeFileName = `${Date.now()}-${req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const book = new PdfBook({
       chapterId: chapter._id,
       title: { en: titleEn.trim(), ur: titleUr.trim() },
       description: {
         en: (descriptionEn || '').trim(),
         ur: (descriptionUr || '').trim(),
       },
-      fileName: req.file.filename,
+      fileName: safeFileName,
       originalName: req.file.originalname,
-      fileUrl: `/uploads/pdfs/${req.file.filename}`,
+      fileUrl: '/api/pdfs/pending/download',
       fileSize: req.file.size,
       pageCount,
       extractedTextLength: extractedLength,
       uploadedBy: req.user._id,
     });
+    book.fileUrl = `/api/pdfs/${book._id}/download`;
+
+    await PdfFile.create({
+      bookId: book._id,
+      fileName: safeFileName,
+      contentType: req.file.mimetype || 'application/pdf',
+      data: req.file.buffer,
+    });
+    await book.save();
 
     const populated = await PdfBook.findById(book._id).populate('chapterId', 'order title');
     res.status(201).json({ book: populated });
@@ -318,11 +327,7 @@ router.delete('/books/:id', async (req, res) => {
     const book = await PdfBook.findById(req.params.id);
     if (!book) return res.status(404).json({ message: 'PDF book not found' });
 
-    const filePath = path.join(pdfUploadDir, book.fileName);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
-
+    await PdfFile.deleteOne({ bookId: book._id });
     await book.deleteOne();
     res.json({ message: 'PDF book deleted successfully' });
   } catch (err) {
@@ -336,12 +341,12 @@ router.post('/books/:id/generate-mcqs', async (req, res) => {
     const book = await PdfBook.findById(req.params.id).populate('chapterId');
     if (!book) return res.status(404).json({ message: 'PDF book not found' });
 
-    const filePath = path.join(pdfUploadDir, book.fileName);
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ message: 'PDF file is missing on server disk.' });
+    const pdfFile = await PdfFile.findOne({ bookId: book._id });
+    if (!pdfFile || !pdfFile.data) {
+      return res.status(404).json({ message: 'PDF file binary is missing in database.' });
     }
 
-    const { text, numpages } = await extractTextFromPdf(filePath);
+    const { text, numpages } = await extractTextFromPdfBuffer(pdfFile.data);
     if (!text || text.length < 100) {
       return res.status(400).json({
         message:
@@ -460,10 +465,10 @@ router.get('/mcqs/template', (req, res) => {
   res.send(buffer);
 });
 
-const parseCsvFile = (filePath) =>
+const parseCsvBuffer = (buffer) =>
   new Promise((resolve, reject) => {
     const rows = [];
-    fs.createReadStream(filePath)
+    Readable.from(buffer)
       .pipe(csvParser())
       .on('data', (row) => rows.push(row))
       .on('end', () => resolve(rows))
@@ -471,9 +476,8 @@ const parseCsvFile = (filePath) =>
   });
 
 router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, res) => {
-  const filePath = req.file?.path;
   try {
-    if (!req.file) {
+    if (!req.file || !req.file.buffer) {
       return res.status(400).json({ message: 'Please upload an .xlsx or .csv file.' });
     }
 
@@ -490,9 +494,9 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
     const ext = path.extname(req.file.originalname).toLowerCase();
     let rows = [];
     if (ext === '.csv') {
-      rows = await parseCsvFile(filePath);
+      rows = await parseCsvBuffer(req.file.buffer);
     } else {
-      const workbook = XLSX.readFile(filePath);
+      const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
       const firstSheet = workbook.SheetNames[0];
       rows = XLSX.utils.sheet_to_json(workbook.Sheets[firstSheet], { defval: '' });
     }
@@ -556,10 +560,6 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
     });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Bulk MCQ import failed' });
-  } finally {
-    if (filePath && fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
   }
 });
 

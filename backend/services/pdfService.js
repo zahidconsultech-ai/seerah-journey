@@ -1,12 +1,10 @@
-import fs from 'fs';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
 // Import internal lib directly to avoid pdf-parse's index.js test-file bug in ESM
 const pdfParse = require('pdf-parse/lib/pdf-parse.js');
 
-export const extractTextFromPdf = async (filePath) => {
-  const dataBuffer = fs.readFileSync(filePath);
+export const extractTextFromPdfBuffer = async (dataBuffer) => {
   const data = await pdfParse(dataBuffer);
   const text = (data.text || '').replace(/\s+/g, ' ').trim();
   return {
