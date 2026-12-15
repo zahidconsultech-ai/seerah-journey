@@ -33,6 +33,19 @@ router.get('/', async (_req, res) => {
   }
 });
 
+// GET /api/chapters/library/books - All PDF books across all chapters (must precede /:id routes)
+router.get('/library/books', async (_req, res) => {
+  try {
+    const books = await PdfBook.find()
+      .populate('chapterId', 'order title')
+      .sort({ createdAt: -1 })
+      .lean();
+    res.json({ books });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to fetch library books' });
+  }
+});
+
 // GET /api/chapters/:id/quiz - Fetch chapter published MCQs (without correctIndex)
 router.get('/:id/quiz', protect, async (req, res) => {
   try {
@@ -59,19 +72,6 @@ router.get('/:id/books', async (req, res) => {
     res.json({ books });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Failed to fetch chapter books' });
-  }
-});
-
-// GET /api/chapters/library/books - All PDF books across all chapters
-router.get('/library/books', async (_req, res) => {
-  try {
-    const books = await PdfBook.find()
-      .populate('chapterId', 'order title')
-      .sort({ createdAt: -1 })
-      .lean();
-    res.json({ books });
-  } catch (err) {
-    res.status(500).json({ message: err.message || 'Failed to fetch library books' });
   }
 });
 
