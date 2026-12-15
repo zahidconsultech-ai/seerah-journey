@@ -1,0 +1,717 @@
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import csvParser from 'csv-parser';
+import XLSX from 'xlsx';
+import User from '../models/User.js';
+import Chapter from '../models/Chapter.js';
+import MCQ from '../models/MCQ.js';
+import PdfBook from '../models/PdfBook.js';
+import WeeklyWinner from '../models/WeeklyWinner.js';
+import { protect, adminOnly } from '../middleware/auth.js';
+import { uploadPdf, uploadSpreadsheet, pdfUploadDir } from '../middleware/upload.js';
+import { extractTextFromPdf, chunkText } from '../services/pdfService.js';
+import { generateBilingualMcqsFromChunk } from '../services/geminiService.js';
+
+const router = express.Router();
+
+// Protect all admin routes
+router.use(protect, adminOnly);
+
+// ==================== 1. USERS & ANALYTICS ====================
+
+router.get('/users', async (req, res) => {
+  try {
+    const { search = '', ageGroup = 'all', city = '' } = req.query;
+    const filter = { role: 'user' };
+
+    if (ageGroup && ageGroup !== 'all') {
+      filter.ageGroup = ageGroup;
+    }
+    if (city.trim()) {
+      filter.city = { $regex: city.trim(), $options: 'i' };
+    }
+    if (search.trim()) {
+      const rx = new RegExp(search.trim(), 'i');
+      filter.$or = [
+        { fullName: rx },
+        { username: rx },
+        { phoneNumber: rx },
+        { city: rx },
+        { schoolOrMadrasa: rx },
+      ];
+    }
+
+    const users = await User.find(filter)
+      .select('-password')
+      .sort({ totalXP: -1, createdAt: -1 })
+      .lean();
+
+    const formatted = users.map((u) => {
+      const total = (u.correctAnswers || 0) + (u.wrongAnswers || 0);
+      return {
+        ...u,
+        accuracy: total > 0 ? Math.round((u.correctAnswers / total) * 100) : 0,
+      };
+    });
+
+    res.json({ users: formatted });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to fetch users' });
+  }
+});
+
+router.get('/users/export-csv', async (_req, res) => {
+  try {
+    const users = await User.find({ role: 'user' })
+      .select('-password')
+      .sort({ totalXP: -1 })
+      .lean();
+
+    const escapeCsv = (val) => {
+      const str = String(val ?? '').replace(/"/g, '""');
+      return `"${str}"`;
+    };
+
+    const headers = [
+      'Full Name',
+      'Username',
+      'Phone Number',
+      'Age Group',
+      'City',
+      'School or Madrasa',
+      'Preferred Language',
+      'Avatar',
+      'Total XP',
+      'Weekly XP',
+      'Correct Answers',
+      'Wrong Answers',
+      'Accuracy %',
+      'Streak Days',
+      'Joined Date',
+    ];
+
+    const rows = users.map((u) => {
+      const total = (u.correctAnswers || 0) + (u.wrongAnswers || 0);
+      const accuracy = total > 0 ? Math.round((u.correctAnswers / total) * 100) : 0;
+      return [
+        u.fullName,
+        u.username,
+        u.phoneNumber,
+        u.ageGroup,
+        u.city,
+        u.schoolOrMadrasa || '',
+        u.preferredLanguage,
+        u.avatar,
+        u.totalXP,
+        u.weeklyXP,
+        u.correctAnswers,
+        u.wrongAnswers,
+        `${accuracy}%`,
+        u.streakDays,
+        new Date(u.createdAt).toISOString().slice(0, 10),
+      ]
+        .map(escapeCsv)
+        .join(',');
+    });
+
+    const csvContent = '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows].join('\r\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="seerah-youth-users.csv"');
+    res.send(csvContent);
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to export users CSV' });
+  }
+});
+
+router.get('/analytics', async (_req, res) => {
+  try {
+    const [
+      totalUsers,
+      totalChapters,
+      publishedMcqs,
+      draftMcqs,
+      totalBooks,
+      ageGroupAgg,
+      cityAgg,
+    ] = await Promise.all([
+      User.countDocuments({ role: 'user' }),
+      Chapter.countDocuments(),
+      MCQ.countDocuments({ status: 'published' }),
+      MCQ.countDocuments({ status: 'draft' }),
+      PdfBook.countDocuments(),
+      User.aggregate([
+        { $match: { role: 'user' } },
+        { $group: { _id: '$ageGroup', count: { $sum: 1 }, avgXP: { $avg: '$totalXP' } } },
+      ]),
+      User.aggregate([
+        { $match: { role: 'user' } },
+        { $group: { _id: '$city', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: 5 },
+      ]),
+    ]);
+
+    res.json({
+      totalUsers,
+      totalChapters,
+      publishedMcqs,
+      draftMcqs,
+      totalBooks,
+      ageGroupStats: ageGroupAgg,
+      topCities: cityAgg,
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to load analytics' });
+  }
+});
+
+// ==================== 2. WEEKLY WINNER MANAGEMENT ====================
+
+router.get('/leaderboard', async (req, res) => {
+  try {
+    const { ageGroup } = req.query;
+    const filter = { role: 'user' };
+    if (ageGroup && ageGroup !== 'all') {
+      filter.ageGroup = ageGroup;
+    }
+
+    const topUsers = await User.find(filter)
+      .select('fullName username phoneNumber city ageGroup avatar totalXP weeklyXP correctAnswers wrongAnswers streakDays')
+      .sort({ weeklyXP: -1, totalXP: -1 })
+      .limit(10)
+      .lean();
+
+    const leaders = topUsers.map((u, idx) => {
+      const total = (u.correctAnswers || 0) + (u.wrongAnswers || 0);
+      return {
+        ...u,
+        rank: idx + 1,
+        accuracy: total > 0 ? Math.round((u.correctAnswers / total) * 100) : 0,
+      };
+    });
+
+    const activeWinner = await WeeklyWinner.findOne({ isActiveBanner: true })
+      .sort({ createdAt: -1 })
+      .lean();
+    const history = await WeeklyWinner.find().sort({ createdAt: -1 }).limit(20).lean();
+
+    res.json({ leaders, activeWinner, history });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to fetch admin leaderboard' });
+  }
+});
+
+router.post('/announce-winner', async (req, res) => {
+  try {
+    const { userId, weekLabel } = req.body;
+    let targetUser;
+
+    if (userId) {
+      targetUser = await User.findById(userId);
+    } else {
+      targetUser = await User.findOne({ role: 'user' }).sort({ weeklyXP: -1, totalXP: -1 });
+    }
+
+    if (!targetUser) {
+      return res.status(404).json({ message: 'No eligible student user found to announce.' });
+    }
+
+    const total = (targetUser.correctAnswers || 0) + (targetUser.wrongAnswers || 0);
+    const accuracy = total > 0 ? Math.round((targetUser.correctAnswers / total) * 100) : 0;
+
+    await WeeklyWinner.updateMany({ isActiveBanner: true }, { isActiveBanner: false });
+
+    const label =
+      (weekLabel || '').trim() ||
+      `Week of ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
+
+    const winner = await WeeklyWinner.create({
+      userId: targetUser._id,
+      fullName: targetUser.fullName,
+      username: targetUser.username,
+      city: targetUser.city,
+      ageGroup: targetUser.ageGroup,
+      avatar: targetUser.avatar,
+      weeklyXP: targetUser.weeklyXP,
+      accuracy,
+      weekLabel: label,
+      announcedBy: req.user._id,
+      isActiveBanner: true,
+    });
+
+    res.status(201).json({ winner });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to announce weekly winner' });
+  }
+});
+
+router.post('/reset-weekly-xp', async (_req, res) => {
+  try {
+    const result = await User.updateMany({ role: 'user' }, { $set: { weeklyXP: 0 } });
+    res.json({
+      message: 'Weekly XP has been reset for all students.',
+      modifiedCount: result.modifiedCount,
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to reset weekly XP' });
+  }
+});
+
+// ==================== 3. PDF LIBRARY + AI AUTO-MCQ GENERATOR ====================
+
+router.post('/books', uploadPdf.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'Please upload a PDF file.' });
+    }
+
+    const { chapterId, titleEn, titleUr, descriptionEn, descriptionUr } = req.body;
+    if (!chapterId || !titleEn || !titleUr) {
+      fs.unlinkSync(req.file.path);
+      return res
+        .status(400)
+        .json({ message: 'Chapter, English title, and Urdu title are required.' });
+    }
+
+    const chapter = await Chapter.findById(chapterId);
+    if (!chapter) {
+      fs.unlinkSync(req.file.path);
+      return res.status(404).json({ message: 'Selected chapter not found.' });
+    }
+
+    let extractedLength = 0;
+    let pageCount = 0;
+    try {
+      const parsed = await extractTextFromPdf(req.file.path);
+      extractedLength = parsed.text.length;
+      pageCount = parsed.numpages;
+    } catch {
+      // Allow storing PDF even if scanned/image-only
+    }
+
+    const book = await PdfBook.create({
+      chapterId: chapter._id,
+      title: { en: titleEn.trim(), ur: titleUr.trim() },
+      description: {
+        en: (descriptionEn || '').trim(),
+        ur: (descriptionUr || '').trim(),
+      },
+      fileName: req.file.filename,
+      originalName: req.file.originalname,
+      fileUrl: `/uploads/pdfs/${req.file.filename}`,
+      fileSize: req.file.size,
+      pageCount,
+      extractedTextLength: extractedLength,
+      uploadedBy: req.user._id,
+    });
+
+    const populated = await PdfBook.findById(book._id).populate('chapterId', 'order title');
+    res.status(201).json({ book: populated });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to upload PDF book' });
+  }
+});
+
+router.delete('/books/:id', async (req, res) => {
+  try {
+    const book = await PdfBook.findById(req.params.id);
+    if (!book) return res.status(404).json({ message: 'PDF book not found' });
+
+    const filePath = path.join(pdfUploadDir, book.fileName);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+
+    await book.deleteOne();
+    res.json({ message: 'PDF book deleted successfully' });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to delete PDF book' });
+  }
+});
+
+router.post('/books/:id/generate-mcqs', async (req, res) => {
+  try {
+    const count = Math.min(12, Math.max(2, Number(req.body?.count) || 5));
+    const book = await PdfBook.findById(req.params.id).populate('chapterId');
+    if (!book) return res.status(404).json({ message: 'PDF book not found' });
+
+    const filePath = path.join(pdfUploadDir, book.fileName);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ message: 'PDF file is missing on server disk.' });
+    }
+
+    const { text, numpages } = await extractTextFromPdf(filePath);
+    if (!text || text.length < 100) {
+      return res.status(400).json({
+        message:
+          'Could not extract sufficient selectable text from this PDF. It may be a scanned image PDF.',
+      });
+    }
+
+    book.extractedTextLength = text.length;
+    book.pageCount = numpages;
+
+    const chunks = chunkText(text, 6000, count > 6 ? 2 : 1);
+    const perChunkCount = Math.ceil(count / chunks.length);
+
+    let generated = [];
+    for (const chunk of chunks) {
+      const batch = await generateBilingualMcqsFromChunk({
+        chunkText: chunk,
+        chapterTitleEn: book.chapterId?.title?.en || book.title.en,
+        chapterTitleUr: book.chapterId?.title?.ur || book.title.ur,
+        count: perChunkCount,
+      });
+      generated = generated.concat(batch);
+    }
+
+    generated = generated.slice(0, count);
+
+    if (generated.length === 0) {
+      return res.status(502).json({ message: 'Gemini AI did not return any valid MCQs.' });
+    }
+
+    const docsToInsert = generated.map((item) => ({
+      chapterId: book.chapterId._id,
+      question: item.question,
+      options: item.options,
+      correctIndex: item.correctIndex,
+      explanation: item.explanation,
+      difficulty: item.difficulty,
+      xpValue: item.difficulty === 'hard' ? 30 : item.difficulty === 'easy' ? 15 : 20,
+      status: 'draft',
+      source: 'ai-pdf',
+      sourceBookId: book._id,
+    }));
+
+    const createdMcqs = await MCQ.insertMany(docsToInsert);
+    book.aiMcqsGeneratedCount += createdMcqs.length;
+    await book.save();
+
+    res.status(201).json({
+      message: `${createdMcqs.length} bilingual draft MCQs generated for Admin Review Queue.`,
+      generatedCount: createdMcqs.length,
+      mcqs: createdMcqs,
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'AI MCQ generation failed' });
+  }
+});
+
+// ==================== 4. BULK EXCEL / CSV MCQ IMPORT & TEMPLATE ====================
+
+router.get('/mcqs/template', (req, res) => {
+  const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
+  const sampleRows = [
+    {
+      question_en: 'In which city was Prophet Muhammad ﷺ born?',
+      question_ur: 'نبی کریم ﷺ کس شہر میں پیدا ہوئے؟',
+      option1_en: 'Makkah al-Mukarramah',
+      option1_ur: 'مکہ مکرمہ',
+      option2_en: 'Madinah al-Munawwarah',
+      option2_ur: 'مدینہ منورہ',
+      option3_en: 'Taif',
+      option3_ur: 'طائف',
+      option4_en: 'Jerusalem',
+      option4_ur: 'بیت المقدس',
+      correct_option: 1,
+      explanation_en: 'Prophet Muhammad ﷺ was born in Makkah in the Year of the Elephant (570 CE).',
+      explanation_ur: 'آپ ﷺ ۵۷۰ عیسوی (عام الفیل) میں مکہ مکرمہ میں پیدا ہوئے۔',
+      difficulty: 'easy',
+      status: 'published',
+    },
+    {
+      question_en: 'What title did the people of Makkah give Prophet Muhammad ﷺ for his honesty?',
+      question_ur: 'اہلِ مکہ آپ ﷺ کو سچائی اور امانت داری کی وجہ سے کیا لقب دیتے تھے؟',
+      option1_en: 'Al-Mansoor',
+      option1_ur: 'المنصور',
+      option2_en: 'As-Sadiq Al-Amin',
+      option2_ur: 'الصادق الامین',
+      option3_en: 'Al-Farooq',
+      option3_ur: 'الفاروق',
+      option4_en: 'Al-Hakim',
+      option4_ur: 'الحکیم',
+      correct_option: 2,
+      explanation_en: 'Even before Prophethood, he was universally trusted as As-Sadiq (Truthful) and Al-Amin (Trustworthy).',
+      explanation_ur: 'اعلانِ نبوت سے پہلے بھی آپ ﷺ الصادق (سچے) اور الامین (امانت دار) کے لقب سے مشہور تھے۔',
+      difficulty: 'easy',
+      status: 'published',
+    },
+  ];
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(sampleRows);
+  XLSX.utils.book_append_sheet(wb, ws, 'MCQs_Template');
+
+  if (format === 'csv') {
+    const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="seerah-mcq-template.csv"');
+    return res.send(csv);
+  }
+
+  const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  res.setHeader(
+    'Content-Type',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  );
+  res.setHeader('Content-Disposition', 'attachment; filename="seerah-mcq-template.xlsx"');
+  res.send(buffer);
+});
+
+const parseCsvFile = (filePath) =>
+  new Promise((resolve, reject) => {
+    const rows = [];
+    fs.createReadStream(filePath)
+      .pipe(csvParser())
+      .on('data', (row) => rows.push(row))
+      .on('end', () => resolve(rows))
+      .on('error', (err) => reject(err));
+  });
+
+router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, res) => {
+  const filePath = req.file?.path;
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'Please upload an .xlsx or .csv file.' });
+    }
+
+    const { chapterId, defaultStatus = 'published' } = req.body;
+    if (!chapterId) {
+      return res.status(400).json({ message: 'Please select a target chapter for import.' });
+    }
+
+    const chapter = await Chapter.findById(chapterId);
+    if (!chapter) {
+      return res.status(404).json({ message: 'Target chapter not found.' });
+    }
+
+    const ext = path.extname(req.file.originalname).toLowerCase();
+    let rows = [];
+    if (ext === '.csv') {
+      rows = await parseCsvFile(filePath);
+    } else {
+      const workbook = XLSX.readFile(filePath);
+      const firstSheet = workbook.SheetNames[0];
+      rows = XLSX.utils.sheet_to_json(workbook.Sheets[firstSheet], { defval: '' });
+    }
+
+    const validDocs = [];
+    const errors = [];
+
+    rows.forEach((rawRow, idx) => {
+      // Strip BOM from first key if present
+      const row = {};
+      for (const [k, v] of Object.entries(rawRow)) {
+        row[k.replace(/^\uFEFF/, '').trim()] = typeof v === 'string' ? v.trim() : v;
+      }
+
+      const qEn = row.question_en;
+      const qUr = row.question_ur || qEn;
+      const opts = [
+        { en: row.option1_en, ur: row.option1_ur || row.option1_en },
+        { en: row.option2_en, ur: row.option2_ur || row.option2_en },
+        { en: row.option3_en, ur: row.option3_ur || row.option3_en },
+        { en: row.option4_en, ur: row.option4_ur || row.option4_en },
+      ];
+      const correctOpt = Number(row.correct_option);
+
+      if (!qEn || opts.some((o) => !o.en) || !Number.isInteger(correctOpt) || correctOpt < 1 || correctOpt > 4) {
+        errors.push(`Row ${idx + 2}: Missing question, 4 options, or valid correct_option (1-4).`);
+        return;
+      }
+
+      const difficulty = ['easy', 'medium', 'hard'].includes(String(row.difficulty).toLowerCase())
+        ? String(row.difficulty).toLowerCase()
+        : 'medium';
+      const status = ['draft', 'published'].includes(String(row.status).toLowerCase())
+        ? String(row.status).toLowerCase()
+        : defaultStatus === 'draft'
+        ? 'draft'
+        : 'published';
+
+      validDocs.push({
+        chapterId: chapter._id,
+        question: { en: String(qEn), ur: String(qUr) },
+        options: opts.map((o) => ({ en: String(o.en), ur: String(o.ur) })),
+        correctIndex: correctOpt - 1,
+        explanation: {
+          en: String(row.explanation_en || 'Authentic Seerah lesson.'),
+          ur: String(row.explanation_ur || 'سیرتِ نبوی ﷺ کا مستند سبق۔'),
+        },
+        difficulty,
+        xpValue: difficulty === 'hard' ? 30 : difficulty === 'easy' ? 15 : 20,
+        status,
+        source: 'bulk-import',
+      });
+    });
+
+    const inserted = validDocs.length > 0 ? await MCQ.insertMany(validDocs) : [];
+    res.status(201).json({
+      importedCount: inserted.length,
+      skippedCount: errors.length,
+      errors: errors.slice(0, 10),
+      mcqs: inserted,
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Bulk MCQ import failed' });
+  } finally {
+    if (filePath && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  }
+});
+
+// ==================== 5. CHAPTER & MCQ CRUD + REVIEW QUEUE ====================
+
+router.get('/chapters', async (_req, res) => {
+  try {
+    const chapters = await Chapter.find().sort({ order: 1 }).lean();
+    res.json({ chapters });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to fetch chapters' });
+  }
+});
+
+router.post('/chapters', async (req, res) => {
+  try {
+    const { order, title, description, period, icon, xpReward, isPublished } = req.body;
+    if (!order || !title?.en || !title?.ur || !description?.en || !description?.ur) {
+      return res.status(400).json({ message: 'Order, bilingual title, and bilingual description are required.' });
+    }
+    const chapter = await Chapter.create({
+      order: Number(order),
+      title,
+      description,
+      period: period || { en: '', ur: '' },
+      icon: icon || 'BookOpen',
+      xpReward: Number(xpReward) || 100,
+      isPublished: isPublished !== false,
+    });
+    res.status(201).json({ chapter });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to create chapter' });
+  }
+});
+
+router.put('/chapters/:id', async (req, res) => {
+  try {
+    const chapter = await Chapter.findByIdAndUpdate(req.params.id, req.body, {
+      new: true,
+      runValidators: true,
+    });
+    if (!chapter) return res.status(404).json({ message: 'Chapter not found' });
+    res.json({ chapter });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to update chapter' });
+  }
+});
+
+router.delete('/chapters/:id', async (req, res) => {
+  try {
+    const chapter = await Chapter.findById(req.params.id);
+    if (!chapter) return res.status(404).json({ message: 'Chapter not found' });
+    await MCQ.deleteMany({ chapterId: chapter._id });
+    await chapter.deleteOne();
+    res.json({ message: 'Chapter and its MCQs deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to delete chapter' });
+  }
+});
+
+router.get('/mcqs', async (req, res) => {
+  try {
+    const { chapterId, status, source } = req.query;
+    const filter = {};
+    if (chapterId && chapterId !== 'all') filter.chapterId = chapterId;
+    if (status && status !== 'all') filter.status = status;
+    if (source && source !== 'all') filter.source = source;
+
+    const mcqs = await MCQ.find(filter)
+      .populate('chapterId', 'order title')
+      .populate('sourceBookId', 'title')
+      .sort({ status: 1, createdAt: -1 })
+      .lean();
+
+    res.json({ mcqs });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to fetch MCQs' });
+  }
+});
+
+router.post('/mcqs', async (req, res) => {
+  try {
+    const { chapterId, question, options, correctIndex, explanation, difficulty, status } = req.body;
+    const mcq = await MCQ.create({
+      chapterId,
+      question,
+      options,
+      correctIndex: Number(correctIndex),
+      explanation,
+      difficulty: difficulty || 'medium',
+      xpValue: difficulty === 'hard' ? 30 : difficulty === 'easy' ? 15 : 20,
+      status: status || 'published',
+      source: 'manual',
+    });
+    const populated = await MCQ.findById(mcq._id).populate('chapterId', 'order title');
+    res.status(201).json({ mcq: populated });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to create MCQ' });
+  }
+});
+
+router.put('/mcqs/:id', async (req, res) => {
+  try {
+    const mcq = await MCQ.findByIdAndUpdate(req.params.id, req.body, {
+      new: true,
+      runValidators: true,
+    }).populate('chapterId', 'order title');
+    if (!mcq) return res.status(404).json({ message: 'MCQ not found' });
+    res.json({ mcq });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to update MCQ' });
+  }
+});
+
+router.patch('/mcqs/:id/approve', async (req, res) => {
+  try {
+    const mcq = await MCQ.findByIdAndUpdate(
+      req.params.id,
+      { status: 'published' },
+      { new: true }
+    ).populate('chapterId', 'order title');
+    if (!mcq) return res.status(404).json({ message: 'MCQ not found' });
+    res.json({ mcq });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to approve MCQ' });
+  }
+});
+
+router.post('/mcqs/approve-bulk', async (req, res) => {
+  try {
+    const { ids } = req.body;
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ message: 'MCQ IDs array is required.' });
+    }
+    const result = await MCQ.updateMany(
+      { _id: { $in: ids } },
+      { $set: { status: 'published' } }
+    );
+    res.json({ approvedCount: result.modifiedCount });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to bulk approve MCQs' });
+  }
+});
+
+router.delete('/mcqs/:id', async (req, res) => {
+  try {
+    const mcq = await MCQ.findByIdAndDelete(req.params.id);
+    if (!mcq) return res.status(404).json({ message: 'MCQ not found' });
+    res.json({ message: 'MCQ deleted successfully' });
+  } catch (err) {
+    res.status(500).json({ message: err.message || 'Failed to delete MCQ' });
+  }
+});
+
+export default router;

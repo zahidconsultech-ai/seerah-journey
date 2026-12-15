@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+backend/node_modules/
+frontend/node_modules/
+
+# Environment files
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env
+
+# Local uploaded files (ephemeral on free hosting)
+backend/uploads/pdfs/*
+backend/uploads/temp/*
+!backend/uploads/pdfs/.gitkeep
+!backend/uploads/temp/.gitkeep
+
+# Build outputs
+frontend/dist/
+frontend/android/app/build/
+frontend/android/.gradle/
+frontend/android/build/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
