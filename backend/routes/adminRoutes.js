@@ -400,7 +400,9 @@ router.post('/books/:id/generate-mcqs', async (req, res) => {
       mcqs: createdMcqs,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message || 'AI MCQ generation failed' });
+    console.error('[AI MCQ Generation Error]:', err?.message || err);
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+    res.status(status).json({ message: err.message || 'AI MCQ generation failed' });
   }
 });
 

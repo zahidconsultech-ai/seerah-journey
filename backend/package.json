@@ -1,6 +1,6 @@
 {
   "name": "seerah-journey-backend",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Bilingual Seerah Educational App Backend (MERN + Gemini AI)",
   "main": "server.js",
   "type": "module",

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { UserPlus, Loader2, Check } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import IslamicAvatar from '../components/IslamicAvatar';
+import PasswordInput from '../components/PasswordInput';
 
 const RegisterPage = () => {
   const { t, i18n } = useTranslation();
@@ -133,13 +134,12 @@ const RegisterPage = () => {
 
             <div>
               <label className="block text-sm font-semibold mb-1">{t('auth.password')} *</label>
-              <input
-                type="password"
+              <PasswordInput
                 required
                 minLength={6}
                 value={form.password}
                 onChange={(e) => updateField('password', e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-ivory-border dark:border-slate-700 bg-ivory-warm dark:bg-slate-darker focus:outline-none focus:ring-2 focus:ring-emerald-deep"
+                autoComplete="new-password"
               />
             </div>
 

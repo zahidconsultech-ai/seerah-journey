@@ -62,8 +62,11 @@ const AppShell = () => (
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </main>
-    <footer className="border-t border-gold-royal/25 bg-white/80 dark:bg-slate-darker/90 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
-      Seerah Journey ﷺ • Bilingual Educational Platform for Youth (Ages 10–18)
+    <footer className="border-t border-gold-royal/25 bg-white/80 dark:bg-slate-darker/90 py-4 px-4 text-center text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2 flex-wrap">
+      <span>Seerah Journey ﷺ • Bilingual Educational Platform for Youth (Ages 10–18)</span>
+      <span className="px-2 py-0.5 rounded-full bg-emerald-soft dark:bg-emerald-950/60 text-emerald-deep dark:text-gold-light border border-gold-royal/40 font-bold text-[11px]">
+        v2.0
+      </span>
     </footer>
   </div>
 );

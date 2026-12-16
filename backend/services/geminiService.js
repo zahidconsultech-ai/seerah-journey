@@ -104,15 +104,25 @@ Text Excerpt:
 ${chunkText}
 """`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: mcqResponseSchema,
-      temperature: 0.4,
-    },
-  });
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: mcqResponseSchema,
+        temperature: 0.4,
+      },
+    });
+  } catch (apiErr) {
+    const status = apiErr?.status || apiErr?.code || 502;
+    const detail = apiErr?.message || 'Unknown Gemini API error';
+    console.error(`[Gemini API Error] (${status}):`, detail);
+    const cleanErr = new Error(`Gemini AI request failed (${status}): ${detail}`);
+    cleanErr.status = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
+    throw cleanErr;
+  }
 
   const rawText = response.text;
   if (!rawText) return [];

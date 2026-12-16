@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { LogIn, Sparkles, Loader2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PasswordInput from '../components/PasswordInput';
 
 const LoginPage = () => {
   const { t } = useTranslation();
@@ -64,12 +65,12 @@ const LoginPage = () => {
 
           <div>
             <label className="block text-sm font-semibold mb-1.5">{t('auth.password')}</label>
-            <input
-              type="password"
+            <PasswordInput
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-4 py-2.5 rounded-xl border border-ivory-border dark:border-slate-700 bg-ivory-warm dark:bg-slate-darker focus:outline-none focus:ring-2 focus:ring-emerald-deep"
+              autoComplete="current-password"
+              className="px-4"
             />
           </div>
 

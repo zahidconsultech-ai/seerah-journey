@@ -65,6 +65,7 @@ app.get('/api/health', (_req, res) => {
   const dbConnected = mongoose.connection.readyState === 1;
   res.json({
     status: 'ok',
+    version: '2.0.0',
     db: dbConnected ? 'connected' : 'disconnected',
     service: 'Seerah Journey API',
     timestamp: new Date().toISOString(),
