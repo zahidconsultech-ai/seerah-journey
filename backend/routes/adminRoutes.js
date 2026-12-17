@@ -513,12 +513,50 @@ const pickField = (row, candidates) => {
   return '';
 };
 
-const parseCorrectOptionIndex = (rawVal) => {
-  const str = String(rawVal ?? '').trim().toUpperCase();
-  if (['1', 'A'].includes(str)) return 0;
-  if (['2', 'B'].includes(str)) return 1;
-  if (['3', 'C'].includes(str)) return 2;
-  if (['4', 'D'].includes(str)) return 3;
+const normalizeHeaderKey = (k) =>
+  String(k || '')
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+
+const rowHasAnyContent = (rawRow) =>
+  Object.values(rawRow || {}).some((v) => v !== undefined && v !== null && String(v).trim() !== '');
+
+const parseCorrectOptionIndex = (rawVal, opts) => {
+  const original = String(rawVal ?? '').trim();
+  if (!original) return -1;
+
+  // Normalize Urdu digits -> ASCII digits
+  const urduDigitsNormalized = original
+    .replace(/۱/g, '1')
+    .replace(/۲/g, '2')
+    .replace(/۳/g, '3')
+    .replace(/۴/g, '4');
+
+  const compact = urduDigitsNormalized
+    .toUpperCase()
+    .replace(/^(OPTION|OPT|ANSWER|ANS)[\s:._-]*/i, '')
+    .replace(/[.)\]]+$/, '')
+    .trim();
+
+  if (compact === '0') return 0;
+  if (compact === '1' || compact === 'A' || original === 'ا') return 0;
+  if (compact === '2' || compact === 'B' || original === 'ب') return 1;
+  if (compact === '3' || compact === 'C' || original === 'ج') return 2;
+  if (compact === '4' || compact === 'D' || original === 'د') return 3;
+
+  // Fallback: exact text match against any option in English or Urdu
+  const lowerOriginal = original.toLowerCase();
+  for (let i = 0; i < opts.length; i += 1) {
+    if (
+      (opts[i].en && opts[i].en.toLowerCase() === lowerOriginal) ||
+      (opts[i].ur && opts[i].ur.toLowerCase() === lowerOriginal)
+    ) {
+      return i;
+    }
+  }
+
   return -1;
 };
 
@@ -553,14 +591,25 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
       rows = await parseCsvBuffer(req.file.buffer);
     } else {
       const workbook = XLSX.read(req.file.buffer, { type: 'buffer', codepage: 65001 });
-      const firstSheet = workbook.SheetNames[0];
-      rows = XLSX.utils.sheet_to_json(workbook.Sheets[firstSheet], { defval: '' });
+      // Pick the first non-empty sheet in case workbook has multiple sheets
+      for (const sheetName of workbook.SheetNames) {
+        const sheetRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
+        if (sheetRows.some(rowHasAnyContent)) {
+          rows = sheetRows;
+          break;
+        }
+      }
     }
 
-    if (!Array.isArray(rows) || rows.length === 0) {
+    // Filter out completely blank trailing rows
+    const nonEmptyRows = rows
+      .map((rawRow, idx) => ({ rawRow, excelRowNumber: idx + 2 }))
+      .filter(({ rawRow }) => rowHasAnyContent(rawRow));
+
+    if (nonEmptyRows.length === 0) {
       return res.status(400).json({
-        error: 'The uploaded spreadsheet is empty or contains no data rows.',
-        message: 'The uploaded spreadsheet is empty or contains no data rows.',
+        error: 'The uploaded spreadsheet is empty or contains no readable data rows.',
+        message: 'The uploaded spreadsheet is empty or contains no readable data rows.',
       });
     }
 
@@ -568,45 +617,59 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
     const errors = [];
     const detectedHeaders = new Set();
 
-    rows.forEach((rawRow, idx) => {
+    nonEmptyRows.forEach(({ rawRow, excelRowNumber }) => {
       const row = {};
       for (const [k, v] of Object.entries(rawRow)) {
-        const cleanKey = String(k || '')
-          .replace(/^\uFEFF/, '')
-          .trim()
-          .toLowerCase()
-          .replace(/[\s-]+/g, '_');
+        const cleanKey = normalizeHeaderKey(k);
         if (cleanKey) detectedHeaders.add(cleanKey);
         row[cleanKey] = typeof v === 'string' ? v.trim() : v;
       }
 
-      const qEn = pickField(row, ['question_en', 'question', 'question_english']);
-      const qUr = pickField(row, ['question_ur', 'question_urdu']) || qEn;
+      const rawQEn = pickField(row, ['question_en', 'question', 'question_english', 'q_en']);
+      const rawQUr = pickField(row, ['question_ur', 'question_urdu', 'q_ur']);
+      const qEn = rawQEn || rawQUr;
+      const qUr = rawQUr || rawQEn;
 
-      const opt1En = pickField(row, ['option1_en', 'option_1_en', 'option_a_en', 'option_a', 'option1', 'a']);
-      const opt1Ur = pickField(row, ['option1_ur', 'option_1_ur', 'option_a_ur']) || opt1En;
-      const opt2En = pickField(row, ['option2_en', 'option_2_en', 'option_b_en', 'option_b', 'option2', 'b']);
-      const opt2Ur = pickField(row, ['option2_ur', 'option_2_ur', 'option_b_ur']) || opt2En;
-      const opt3En = pickField(row, ['option3_en', 'option_3_en', 'option_c_en', 'option_c', 'option3', 'c']);
-      const opt3Ur = pickField(row, ['option3_ur', 'option_3_ur', 'option_c_ur']) || opt3En;
-      const opt4En = pickField(row, ['option4_en', 'option_4_en', 'option_d_en', 'option_d', 'option4', 'd']);
-      const opt4Ur = pickField(row, ['option4_ur', 'option_4_ur', 'option_d_ur']) || opt4En;
+      const rawO1En = pickField(row, ['option1_en', 'option_1_en', 'option_a_en', 'option_a', 'option1', 'option_1', 'a']);
+      const rawO1Ur = pickField(row, ['option1_ur', 'option_1_ur', 'option_a_ur']);
+      const rawO2En = pickField(row, ['option2_en', 'option_2_en', 'option_b_en', 'option_b', 'option2', 'option_2', 'b']);
+      const rawO2Ur = pickField(row, ['option2_ur', 'option_2_ur', 'option_b_ur']);
+      const rawO3En = pickField(row, ['option3_en', 'option_3_en', 'option_c_en', 'option_c', 'option3', 'option_3', 'c']);
+      const rawO3Ur = pickField(row, ['option3_ur', 'option_3_ur', 'option_c_ur']);
+      const rawO4En = pickField(row, ['option4_en', 'option_4_en', 'option_d_en', 'option_d', 'option4', 'option_4', 'd']);
+      const rawO4Ur = pickField(row, ['option4_ur', 'option_4_ur', 'option_d_ur']);
 
       const opts = [
-        { en: opt1En, ur: opt1Ur },
-        { en: opt2En, ur: opt2Ur },
-        { en: opt3En, ur: opt3Ur },
-        { en: opt4En, ur: opt4Ur },
+        { en: rawO1En || rawO1Ur, ur: rawO1Ur || rawO1En },
+        { en: rawO2En || rawO2Ur, ur: rawO2Ur || rawO2En },
+        { en: rawO3En || rawO3Ur, ur: rawO3Ur || rawO3En },
+        { en: rawO4En || rawO4Ur, ur: rawO4Ur || rawO4En },
       ];
 
-      const correctIdx = parseCorrectOptionIndex(
-        pickField(row, ['correct_option', 'correct_answer', 'correct', 'answer', 'correct_index'])
-      );
+      const rawCorrect = pickField(row, [
+        'correct_option',
+        'correct_answer',
+        'correct',
+        'answer',
+        'correct_index',
+      ]);
+      const correctIdx = parseCorrectOptionIndex(rawCorrect, opts);
 
-      if (!qEn || opts.some((o) => !o.en) || correctIdx < 0 || correctIdx > 3) {
-        errors.push(
-          `Row ${idx + 2}: Missing question, 4 options, or valid correct_option (1-4 or A-D).`
+      const missingParts = [];
+      if (!qEn) missingParts.push('question (question_en or question_ur)');
+      opts.forEach((o, i) => {
+        if (!o.en) missingParts.push(`option ${i + 1}`);
+      });
+      if (correctIdx < 0 || correctIdx > 3) {
+        missingParts.push(
+          rawCorrect
+            ? `valid correct_option (got "${rawCorrect}")`
+            : 'correct_option'
         );
+      }
+
+      if (missingParts.length > 0) {
+        errors.push(`Row ${excelRowNumber}: Missing/invalid ${missingParts.join(', ')}.`);
         return;
       }
 
@@ -620,12 +683,10 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
         ? 'draft'
         : 'published';
 
-      const expEn =
-        pickField(row, ['explanation_en', 'explanation', 'fact_en']) ||
-        'Authentic Seerah lesson.';
-      const expUr =
-        pickField(row, ['explanation_ur', 'explanation_urdu', 'fact_ur']) ||
-        'سیرتِ نبوی ﷺ کا مستند سبق۔';
+      const rawExpEn = pickField(row, ['explanation_en', 'explanation', 'fact_en']);
+      const rawExpUr = pickField(row, ['explanation_ur', 'explanation_urdu', 'fact_ur']);
+      const expEn = rawExpEn || rawExpUr || '';
+      const expUr = rawExpUr || rawExpEn || '';
 
       validDocs.push({
         chapterId: chapter._id,
@@ -641,7 +702,7 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
     });
 
     if (validDocs.length === 0) {
-      const headerList = Array.from(detectedHeaders).slice(0, 12).join(', ') || 'none';
+      const headerList = Array.from(detectedHeaders).slice(0, 14).join(', ') || 'none';
       const msg = `No valid MCQs found (${errors.length} rows skipped). Detected columns: [${headerList}]. First issue: ${
         errors[0] || 'Check template column headers.'
       }`;

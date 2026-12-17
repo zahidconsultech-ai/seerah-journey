@@ -305,7 +305,7 @@ const QuizPage = () => {
           className="rounded-3xl bg-white dark:bg-slate-dark gold-border-card p-6 sm:p-8 shadow-islamic space-y-6"
         >
           <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white leading-relaxed">
-            {currentMcq.question?.[lang] || currentMcq.question?.en}
+            {currentMcq.question?.[lang] || currentMcq.question?.en || currentMcq.question?.ur}
           </h2>
 
           <div className="space-y-3">
@@ -338,7 +338,7 @@ const QuizPage = () => {
                       {String.fromCharCode(65 + idx)}
                     </span>
                     <span className="font-semibold text-base">
-                      {opt?.[lang] || opt?.en}
+                      {opt?.[lang] || opt?.en || opt?.ur}
                     </span>
                   </div>
                   {isCorrectOption && <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />}
@@ -371,12 +371,20 @@ const QuizPage = () => {
                 </span>
               </div>
 
-              <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 mt-2">
-                {t('quiz.learningFact')}
-              </div>
-              <p className="text-sm sm:text-base text-slate-800 dark:text-slate-200 mt-1 leading-relaxed">
-                {answerFeedback.explanation?.[lang] || answerFeedback.explanation?.en}
-              </p>
+              {(answerFeedback.explanation?.[lang] ||
+                answerFeedback.explanation?.en ||
+                answerFeedback.explanation?.ur) && (
+                <>
+                  <div className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 mt-2">
+                    {t('quiz.learningFact')}
+                  </div>
+                  <p className="text-sm sm:text-base text-slate-800 dark:text-slate-200 mt-1 leading-relaxed">
+                    {answerFeedback.explanation?.[lang] ||
+                      answerFeedback.explanation?.en ||
+                      answerFeedback.explanation?.ur}
+                  </p>
+                </>
+              )}
 
               <div className="mt-4 flex justify-end">
                 <button

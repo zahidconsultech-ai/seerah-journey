@@ -8,6 +8,14 @@ const bilingualText = new mongoose.Schema(
   { _id: false }
 );
 
+const optionalBilingualText = new mongoose.Schema(
+  {
+    en: { type: String, default: '', trim: true },
+    ur: { type: String, default: '', trim: true },
+  },
+  { _id: false }
+);
+
 const mcqSchema = new mongoose.Schema(
   {
     chapterId: { type: mongoose.Schema.Types.ObjectId, ref: 'Chapter', required: true, index: true },
@@ -21,7 +29,7 @@ const mcqSchema = new mongoose.Schema(
       required: true,
     },
     correctIndex: { type: Number, min: 0, max: 3, required: true },
-    explanation: { type: bilingualText, required: true },
+    explanation: { type: optionalBilingualText, default: () => ({ en: '', ur: '' }) },
     difficulty: { type: String, enum: ['easy', 'medium', 'hard'], default: 'medium' },
     xpValue: { type: Number, default: 20 },
     status: { type: String, enum: ['published', 'draft'], default: 'published', index: true },
