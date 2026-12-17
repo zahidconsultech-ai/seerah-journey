@@ -361,20 +361,26 @@ router.post('/books/:id/generate-mcqs', async (req, res) => {
     const perChunkCount = Math.ceil(count / chunks.length);
 
     let generated = [];
+    let modelUsed = 'gemini-3.5-flash-lite';
     for (const chunk of chunks) {
-      const batch = await generateBilingualMcqsFromChunk({
+      const batchResult = await generateBilingualMcqsFromChunk({
         chunkText: chunk,
         chapterTitleEn: book.chapterId?.title?.en || book.title.en,
         chapterTitleUr: book.chapterId?.title?.ur || book.title.ur,
         count: perChunkCount,
       });
+      const batch = Array.isArray(batchResult) ? batchResult : batchResult?.mcqs || [];
+      if (batchResult?.modelUsed) modelUsed = batchResult.modelUsed;
       generated = generated.concat(batch);
     }
 
     generated = generated.slice(0, count);
 
     if (generated.length === 0) {
-      return res.status(502).json({ message: 'Gemini AI did not return any valid MCQs.' });
+      return res.status(502).json({
+        message:
+          'Gemini AI did not return any valid MCQs for this excerpt. Your PDF is safely saved — please retry.',
+      });
     }
 
     const docsToInsert = generated.map((item) => ({
@@ -395,14 +401,20 @@ router.post('/books/:id/generate-mcqs', async (req, res) => {
     await book.save();
 
     res.status(201).json({
-      message: `${createdMcqs.length} bilingual draft MCQs generated for Admin Review Queue.`,
+      message: `${createdMcqs.length} bilingual draft MCQs generated (${modelUsed}) for Admin Review Queue.`,
       generatedCount: createdMcqs.length,
+      modelUsed,
       mcqs: createdMcqs,
     });
   } catch (err) {
     console.error('[AI MCQ Generation Error]:', err?.message || err);
     const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
-    res.status(status).json({ message: err.message || 'AI MCQ generation failed' });
+    const rawMsg = String(err?.message || '');
+    const friendly =
+      rawMsg.trim().startsWith('{') || /503|UNAVAILABLE/i.test(rawMsg)
+        ? 'Gemini AI is temporarily experiencing high demand. Your PDF is safely saved in the Library — please click "Retry AI MCQ Generation" in a moment.'
+        : rawMsg || 'AI MCQ generation failed. Please try again.';
+    res.status(status).json({ message: friendly });
   }
 });
 

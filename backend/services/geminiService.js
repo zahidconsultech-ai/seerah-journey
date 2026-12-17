@@ -1,5 +1,127 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
+const MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+const RETRY_DELAYS_MS = [2000, 4000, 6000];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const extractStatusAndMessage = (err) => {
+  const rawMsg = String(err?.message || '');
+  let status = Number(err?.status || err?.code || 0);
+
+  // Inspect embedded JSON if SDK wrapped an HTTP response body inside message
+  if (!status || rawMsg.trim().startsWith('{')) {
+    try {
+      const jsonMatch = rawMsg.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        status = Number(parsed?.error?.code || parsed?.code || status);
+      }
+    } catch {
+      // Ignore JSON parse errors
+    }
+  }
+
+  if (!status) {
+    if (/503|UNAVAILABLE|high demand/i.test(rawMsg)) status = 503;
+    else if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMsg)) status = 429;
+    else if (/404|NOT_FOUND|no longer available/i.test(rawMsg)) status = 404;
+    else if (/401|403|API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)) status = 401;
+  }
+
+  return { status: status || 502, rawMsg };
+};
+
+const toFriendlyGeminiError = (status, rawMsg) => {
+  if (status === 503) {
+    return new Error(
+      'Gemini AI is temporarily busy (high demand). Your PDF is safely saved in the Library — please click "Retry AI MCQ Generation" in a moment.'
+    );
+  }
+  if (status === 429) {
+    return new Error(
+      'Gemini AI rate limit reached. Your PDF is safely saved — please wait a few seconds and click "Retry AI MCQ Generation".'
+    );
+  }
+  if (status === 401 || status === 403) {
+    return new Error(
+      'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in backend settings.'
+    );
+  }
+  if (status === 404) {
+    return new Error(
+      'No compatible Gemini model was available right now. Your PDF is safely saved — please retry shortly.'
+    );
+  }
+
+  // Strip raw JSON payloads if any
+  const cleaned = rawMsg.replace(/\{[\s\S]*\}/g, '').trim();
+  return new Error(
+    cleaned || 'Gemini AI could not process this request right now. Your PDF is safely saved — please retry.'
+  );
+};
+
+const callWithRetryAndFallback = async (ai, prompt) => {
+  let lastStatus = 502;
+  let lastRawMsg = '';
+
+  for (let mIdx = 0; mIdx < MODEL_CHAIN.length; mIdx += 1) {
+    const modelName = MODEL_CHAIN[mIdx];
+    const maxAttempts = mIdx === 0 ? 3 : 2; // 3 attempts on primary, 2 on fallback models
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: mcqResponseSchema,
+            temperature: 0.4,
+          },
+        });
+        return { response, modelUsed: modelName };
+      } catch (err) {
+        const { status, rawMsg } = extractStatusAndMessage(err);
+        lastStatus = status;
+        lastRawMsg = rawMsg;
+        console.error(
+          `[Gemini API Error] model=${modelName} attempt=${attempt}/${maxAttempts} status=${status}:`,
+          rawMsg
+        );
+
+        // Auth errors won't recover on retry or fallback
+        if (status === 401 || status === 403) {
+          const friendly = toFriendlyGeminiError(status, rawMsg);
+          friendly.status = status;
+          throw friendly;
+        }
+
+        // Model unavailable/not found -> jump immediately to next fallback model
+        if (status === 404) {
+          break;
+        }
+
+        // Transient 503 / 429 -> exponential backoff (2s, 4s, 6s) before retrying
+        const isTransient = status === 503 || status === 429;
+        if (isTransient && attempt < maxAttempts) {
+          const delayMs = RETRY_DELAYS_MS[attempt - 1] || 4000;
+          console.warn(`[Gemini Retry] Waiting ${delayMs}ms before retry on ${modelName}...`);
+          await sleep(delayMs);
+          continue;
+        }
+
+        // Non-transient error or retries exhausted -> try next fallback model
+        break;
+      }
+    }
+  }
+
+  const friendly = toFriendlyGeminiError(lastStatus, lastRawMsg);
+  friendly.status = lastStatus >= 400 && lastStatus < 600 ? lastStatus : 503;
+  throw friendly;
+};
+
 const mcqResponseSchema = {
   type: Type.ARRAY,
   items: {
@@ -78,9 +200,11 @@ export const generateBilingualMcqsFromChunk = async ({
 }) => {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'your_google_gemini_api_key_here') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured in backend .env. Please add a valid Gemini API key.'
+    const err = new Error(
+      'GEMINI_API_KEY is not configured in backend settings. Please add a valid Gemini API key.'
     );
+    err.status = 400;
+    throw err;
   }
 
   const ai = new GoogleGenAI({ apiKey });
@@ -104,28 +228,10 @@ Text Excerpt:
 ${chunkText}
 """`;
 
-  let response;
-  try {
-    response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: mcqResponseSchema,
-        temperature: 0.4,
-      },
-    });
-  } catch (apiErr) {
-    const status = apiErr?.status || apiErr?.code || 502;
-    const detail = apiErr?.message || 'Unknown Gemini API error';
-    console.error(`[Gemini API Error] (${status}):`, detail);
-    const cleanErr = new Error(`Gemini AI request failed (${status}): ${detail}`);
-    cleanErr.status = Number.isInteger(status) && status >= 400 && status < 600 ? status : 502;
-    throw cleanErr;
-  }
+  const { response, modelUsed } = await callWithRetryAndFallback(ai, prompt);
 
   const rawText = response.text;
-  if (!rawText) return [];
+  if (!rawText) return { mcqs: [], modelUsed };
 
   let parsed;
   try {
@@ -135,6 +241,9 @@ ${chunkText}
     parsed = match ? JSON.parse(match[0]) : [];
   }
 
-  if (!Array.isArray(parsed)) return [];
-  return parsed.map(normalizeGeneratedMcq).filter(Boolean);
+  if (!Array.isArray(parsed)) return { mcqs: [], modelUsed };
+  return {
+    mcqs: parsed.map(normalizeGeneratedMcq).filter(Boolean),
+    modelUsed,
+  };
 };

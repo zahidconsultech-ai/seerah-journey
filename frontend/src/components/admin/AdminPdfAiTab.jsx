@@ -1,6 +1,30 @@
-import React, { useEffect, useState } from 'react';
-import { Upload, Sparkles, Trash2, FileText, Loader2, CheckCircle2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Upload,
+  Sparkles,
+  Trash2,
+  FileText,
+  Loader2,
+  CheckCircle2,
+  AlertTriangle,
+  RotateCcw,
+} from 'lucide-react';
 import api from '../../services/api';
+
+const formatFriendlyError = (err, fallback) => {
+  const raw = String(err?.response?.data?.message || err?.message || '').trim();
+  if (!raw) return fallback;
+  if (raw.startsWith('{') || /"error"\s*:\s*\{/i.test(raw)) {
+    if (/503|UNAVAILABLE|high demand/i.test(raw)) {
+      return 'Gemini AI is temporarily busy (high demand). Your PDF is safely saved — please click "Retry AI MCQ Generation".';
+    }
+    if (/429|RESOURCE_EXHAUSTED|rate limit/i.test(raw)) {
+      return 'Gemini AI rate limit reached. Please wait a few seconds and click "Retry AI MCQ Generation".';
+    }
+    return fallback;
+  }
+  return raw;
+};
 
 const AdminPdfAiTab = ({ onMcqsGenerated }) => {
   const [chapters, setChapters] = useState([]);
@@ -13,9 +37,11 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
   const [pdfFile, setPdfFile] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [generatingId, setGeneratingId] = useState(null);
+  const [lastFailedBookId, setLastFailedBookId] = useState(null);
   const [mcqCount, setMcqCount] = useState(5);
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
+  const fileInputRef = useRef(null);
 
   const loadBooksAndChapters = async () => {
     try {
@@ -61,10 +87,11 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
       setDescriptionEn('');
       setDescriptionUr('');
       setPdfFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       setFeedback('PDF book uploaded and added to the In-App Library!');
       await loadBooksAndChapters();
     } catch (err) {
-      setError(err.response?.data?.message || 'PDF upload failed');
+      setError(formatFriendlyError(err, 'PDF upload failed. Please check the file and try again.'));
     } finally {
       setUploading(false);
     }
@@ -73,6 +100,7 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
   const handleGenerateAiMcqs = async (bookId) => {
     setError('');
     setFeedback('');
+    setLastFailedBookId(null);
     setGeneratingId(bookId);
     try {
       const { data } = await api.post(`/admin/books/${bookId}/generate-mcqs`, {
@@ -82,7 +110,13 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
       await loadBooksAndChapters();
       if (onMcqsGenerated) onMcqsGenerated();
     } catch (err) {
-      setError(err.response?.data?.message || 'Gemini AI MCQ generation failed');
+      setLastFailedBookId(bookId);
+      setError(
+        formatFriendlyError(
+          err,
+          'Gemini AI could not generate MCQs right now. Your PDF is safely saved — please click Retry.'
+        )
+      );
     } finally {
       setGeneratingId(null);
     }
@@ -107,8 +141,22 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
         </div>
       )}
       {error && (
-        <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 text-red-700 dark:text-red-300 text-sm font-bold">
-          {error}
+        <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 text-sm font-bold flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          {lastFailedBookId && (
+            <button
+              type="button"
+              disabled={generatingId === lastFailedBookId}
+              onClick={() => handleGenerateAiMcqs(lastFailedBookId)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold transition disabled:opacity-60"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Retry AI MCQ Generation</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -141,6 +189,7 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
           <div>
             <label className="block text-xs font-bold mb-1">Select PDF File *</label>
             <input
+              ref={fileInputRef}
               type="file"
               accept="application/pdf,.pdf"
               onChange={(e) => setPdfFile(e.target.files?.[0] || null)}
@@ -251,14 +300,24 @@ const AdminPdfAiTab = ({ onMcqsGenerated }) => {
                     type="button"
                     disabled={generatingId === book._id}
                     onClick={() => handleGenerateAiMcqs(book._id)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gold-royal hover:bg-gold-light text-emerald-deep font-extrabold text-xs shadow transition disabled:opacity-60"
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-extrabold text-xs shadow transition disabled:opacity-60 ${
+                      lastFailedBookId === book._id
+                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-900'
+                        : 'bg-gold-royal hover:bg-gold-light text-emerald-deep'
+                    }`}
                   >
                     {generatingId === book._id ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : lastFailedBookId === book._id ? (
+                      <RotateCcw className="w-4 h-4" />
                     ) : (
                       <Sparkles className="w-4 h-4" />
                     )}
-                    <span>Auto-Generate MCQs</span>
+                    <span>
+                      {lastFailedBookId === book._id
+                        ? 'Retry AI MCQ Generation'
+                        : 'Auto-Generate MCQs'}
+                    </span>
                   </button>
 
                   <button

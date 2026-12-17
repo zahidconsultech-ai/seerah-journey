@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#064E3B" />
+      <stop offset="100%" stop-color="#047857" />
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="14" y1="14" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A" />
+      <stop offset="55%" stop-color="#D4AF37" />
+      <stop offset="100%" stop-color="#B48811" />
+    </linearGradient>
+  </defs>
+  <!-- Deep Emerald Green rounded square -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#emeraldGrad)" stroke="#D4AF37" stroke-width="2.5" />
+  <!-- Subtle inner geometric frame -->
+  <rect x="6.5" y="6.5" width="51" height="51" rx="10" fill="none" stroke="#D4AF37" stroke-opacity="0.35" stroke-width="1" />
+  <!-- Royal Gold 8-point Islamic geometric star (Rub el Hizb) -->
+  <rect x="19" y="19" width="26" height="26" rx="2" fill="url(#goldGrad)" />
+  <rect x="19" y="19" width="26" height="26" rx="2" transform="rotate(45 32 32)" fill="url(#goldGrad)" />
+  <!-- Inner emerald & gold centerpiece -->
+  <circle cx="32" cy="32" r="7.5" fill="#064E3B" stroke="#FDE68A" stroke-width="1.5" />
+  <circle cx="32" cy="32" r="3" fill="#FDE68A" />
+</svg>
