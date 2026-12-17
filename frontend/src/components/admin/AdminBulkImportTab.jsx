@@ -6,6 +6,11 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
+  Pencil,
+  Trash2,
+  Save,
+  X,
+  FolderOpen,
 } from 'lucide-react';
 import api from '../../services/api';
 
@@ -22,12 +27,39 @@ const AdminBulkImportTab = () => {
   const [error, setError] = useState('');
   const fileInputRef = useRef(null);
 
+  // Uploaded CSV / XLSX File Manager state
+  const [batches, setBatches] = useState([]);
+  const [batchCounts, setBatchCounts] = useState({ totalCsvFiles: 0, totalXlsxFiles: 0, totalFiles: 0 });
+  const [loadingBatches, setLoadingBatches] = useState(true);
+  const [editingBatchId, setEditingBatchId] = useState(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [batchActionId, setBatchActionId] = useState(null);
+  const [batchFeedback, setBatchFeedback] = useState('');
+
+  const loadImportBatches = async () => {
+    setLoadingBatches(true);
+    try {
+      const { data } = await api.get('/import-batches');
+      setBatches(data.batches || []);
+      setBatchCounts({
+        totalCsvFiles: data.totalCsvFiles || 0,
+        totalXlsxFiles: data.totalXlsxFiles || 0,
+        totalFiles: data.totalFiles || 0,
+      });
+    } catch (err) {
+      console.error('Failed to load import batches:', err);
+    } finally {
+      setLoadingBatches(false);
+    }
+  };
+
   useEffect(() => {
     api.get('/admin/chapters').then((res) => {
       const chs = res.data.chapters || [];
       setChapters(chs);
       if (chs.length) setChapterId(chs[0]._id);
     });
+    loadImportBatches();
   }, []);
 
   const handleDownloadTemplate = async (format) => {
@@ -72,6 +104,7 @@ const AdminBulkImportTab = () => {
 
     setError('');
     setResult(null);
+    setBatchFeedback('');
     setImporting(true);
     setImportStatusText(`Uploading "${file.name}" and importing MCQs into database...`);
 
@@ -88,6 +121,7 @@ const AdminBulkImportTab = () => {
       setResult(data);
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      await loadImportBatches();
     } catch (err) {
       const backendMsg =
         err.response?.data?.message ||
@@ -100,6 +134,54 @@ const AdminBulkImportTab = () => {
     } finally {
       setImporting(false);
       setImportStatusText('');
+    }
+  };
+
+  const startRename = (batch) => {
+    setEditingBatchId(batch._id);
+    setRenameValue(batch.fileName);
+  };
+
+  const handleSaveRename = async (batchId) => {
+    const trimmed = renameValue.trim();
+    if (!trimmed) return alert('File name cannot be empty.');
+    setBatchActionId(batchId);
+    setBatchFeedback('');
+    try {
+      const { data } = await api.patch(`/import-batches/${batchId}`, { fileName: trimmed });
+      setEditingBatchId(null);
+      setRenameValue('');
+      setBatchFeedback(data.message || 'File renamed successfully.');
+      await loadImportBatches();
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to rename file');
+    } finally {
+      setBatchActionId(null);
+    }
+  };
+
+  const handleDeleteBatch = async (batch) => {
+    const count = batch.mcqCount || 0;
+    if (
+      !window.confirm(
+        `Delete "${batch.fileName}" and all ${count} MCQ(s) imported from it?`
+      )
+    ) {
+      return;
+    }
+
+    setBatchActionId(batch._id);
+    setBatchFeedback('');
+    try {
+      const { data } = await api.delete(`/import-batches/${batch._id}`);
+      setBatchFeedback(
+        data.message || `Deleted "${batch.fileName}" and ${data.deletedMcqsCount} MCQs.`
+      );
+      await loadImportBatches();
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to delete import batch');
+    } finally {
+      setBatchActionId(null);
     }
   };
 
@@ -148,7 +230,6 @@ const AdminBulkImportTab = () => {
           Bulk Import MCQs (.xlsx / .csv)
         </h3>
 
-        {/* Prominent Processing Spinner Banner */}
         {importing && (
           <div
             role="status"
@@ -242,6 +323,144 @@ const AdminBulkImportTab = () => {
           <span>{importing ? 'Importing MCQs...' : 'Import MCQs Now'}</span>
         </button>
       </form>
+
+      {/* Uploaded CSV / XLSX Files Manager */}
+      <div className="rounded-2xl bg-white dark:bg-slate-dark gold-border-card p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <h3 className="text-lg font-extrabold text-emerald-deep dark:text-gold-light flex items-center gap-2">
+            <FolderOpen className="w-5 h-5 text-gold-royal" />
+            <span>Uploaded CSV / XLSX Files ({batchCounts.totalFiles})</span>
+          </h3>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="px-3.5 py-2 rounded-xl bg-emerald-soft dark:bg-slate-800 border border-emerald-deep/20 dark:border-gold-royal/30 text-xs font-bold">
+              CSV Files Uploaded:{' '}
+              <span className="text-emerald-deep dark:text-gold-light font-extrabold text-sm">
+                {batchCounts.totalCsvFiles}
+              </span>
+            </div>
+            <div className="px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-slate-800 border border-gold-royal/40 text-xs font-bold">
+              XLSX Files Uploaded:{' '}
+              <span className="text-gold-dark dark:text-gold-royal font-extrabold text-sm">
+                {batchCounts.totalXlsxFiles}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {batchFeedback && (
+          <div className="p-3 rounded-xl bg-emerald-soft dark:bg-emerald-950/50 border border-emerald-400 text-emerald-deep dark:text-emerald-200 text-xs sm:text-sm font-bold flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{batchFeedback}</span>
+          </div>
+        )}
+
+        {loadingBatches ? (
+          <div className="py-10 flex justify-center">
+            <Loader2 className="w-6 h-6 animate-spin text-emerald-deep dark:text-gold-royal" />
+          </div>
+        ) : batches.length === 0 ? (
+          <p className="text-sm text-slate-500">
+            No CSV or XLSX files uploaded in tracked batches yet.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {batches.map((batch) => {
+              const isEditing = editingBatchId === batch._id;
+              const isBusy = batchActionId === batch._id;
+              return (
+                <div
+                  key={batch._id}
+                  className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-4 rounded-xl bg-ivory-warm dark:bg-slate-800 border border-ivory-border dark:border-slate-700"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    {isEditing ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-emerald-deep text-sm bg-white dark:bg-slate-darker"
+                        />
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleSaveRename(batch._id)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-deep text-white text-xs font-bold"
+                        >
+                          <Save className="w-3.5 h-3.5" /> Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingBatchId(null);
+                            setRenameValue('');
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-bold"
+                        >
+                          <X className="w-3.5 h-3.5" /> Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-extrabold uppercase ${
+                            batch.fileType === 'csv'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          .{batch.fileType}
+                        </span>
+                        <span className="font-bold text-sm truncate">{batch.fileName}</span>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-deep text-gold-light text-[11px] font-bold">
+                          {batch.mcqCount} MCQs
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      Chapter {batch.chapterId?.order || '?'}:{' '}
+                      {batch.chapterId?.title?.en || 'Unknown'} • Uploaded{' '}
+                      {new Date(batch.createdAt).toLocaleString()}
+                    </div>
+                  </div>
+
+                  {!isEditing && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => startRename(batch)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-white dark:hover:bg-slate-700 text-xs font-bold transition"
+                        title="Rename File"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Rename</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleDeleteBatch(batch)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 dark:bg-red-950/40 text-red-600 dark:text-red-400 text-xs font-bold transition"
+                        title="Delete Entire File & Its MCQs"
+                      >
+                        {isBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>Delete File</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

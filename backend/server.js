@@ -9,6 +9,8 @@ import quizRoutes from './routes/quizRoutes.js';
 import leaderboardRoutes from './routes/leaderboardRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
 import pdfRoutes from './routes/pdfRoutes.js';
+import importBatchRoutes from './routes/importBatchRoutes.js';
+import mcqRoutes from './routes/mcqRoutes.js';
 
 dotenv.config();
 
@@ -65,7 +67,7 @@ app.get('/api/health', (_req, res) => {
   const dbConnected = mongoose.connection.readyState === 1;
   res.json({
     status: 'ok',
-    version: '3.0.0',
+    version: '4.0.0',
     db: dbConnected ? 'connected' : 'disconnected',
     service: 'Seerah Journey API',
     timestamp: new Date().toISOString(),
@@ -78,6 +80,8 @@ app.use('/api/quiz', quizRoutes);
 app.use('/api/leaderboard', leaderboardRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/pdfs', pdfRoutes);
+app.use('/api/import-batches', importBatchRoutes);
+app.use('/api/mcqs', mcqRoutes);
 
 // Global error handler
 app.use((err, _req, res, _next) => {

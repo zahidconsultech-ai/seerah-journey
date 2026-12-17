@@ -8,6 +8,7 @@ import Chapter from '../models/Chapter.js';
 import MCQ from '../models/MCQ.js';
 import PdfBook from '../models/PdfBook.js';
 import PdfFile from '../models/PdfFile.js';
+import ImportBatch from '../models/ImportBatch.js';
 import WeeklyWinner from '../models/WeeklyWinner.js';
 import { protect, adminOnly } from '../middleware/auth.js';
 import { uploadPdf, uploadSpreadsheet } from '../middleware/upload.js';
@@ -715,8 +716,26 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
       });
     }
 
-    const inserted = await MCQ.insertMany(validDocs, { ordered: false });
+    const fileType = ext === '.csv' ? 'csv' : 'xlsx';
+    const importBatch = new ImportBatch({
+      fileName: req.file.originalname,
+      fileType,
+      chapterId: chapter._id,
+      mcqCount: 0,
+      uploadedBy: req.user?._id || null,
+    });
+
+    const docsWithBatch = validDocs.map((doc) => ({
+      ...doc,
+      importBatchId: importBatch._id,
+    }));
+
+    const inserted = await MCQ.insertMany(docsWithBatch, { ordered: false });
     const importedCount = inserted.length;
+
+    importBatch.mcqCount = importedCount;
+    await importBatch.save();
+
     const message =
       errors.length > 0
         ? `Successfully imported ${importedCount} MCQs! (${errors.length} rows skipped.)`
@@ -727,6 +746,7 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
       skippedCount: errors.length,
       message,
       errors: errors.slice(0, 10),
+      importBatch,
     });
   } catch (err) {
     console.error('[Bulk Import Error]:', err);
@@ -785,6 +805,7 @@ router.delete('/chapters/:id', async (req, res) => {
     const chapter = await Chapter.findById(req.params.id);
     if (!chapter) return res.status(404).json({ message: 'Chapter not found' });
     await MCQ.deleteMany({ chapterId: chapter._id });
+    await ImportBatch.deleteMany({ chapterId: chapter._id });
     await chapter.deleteOne();
     res.json({ message: 'Chapter and its MCQs deleted' });
   } catch (err) {
@@ -880,6 +901,12 @@ router.delete('/mcqs/:id', async (req, res) => {
   try {
     const mcq = await MCQ.findByIdAndDelete(req.params.id);
     if (!mcq) return res.status(404).json({ message: 'MCQ not found' });
+
+    if (mcq.importBatchId) {
+      const remainingCount = await MCQ.countDocuments({ importBatchId: mcq.importBatchId });
+      await ImportBatch.findByIdAndUpdate(mcq.importBatchId, { mcqCount: remainingCount });
+    }
+
     res.json({ message: 'MCQ deleted successfully' });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Failed to delete MCQ' });

@@ -39,6 +39,12 @@ const mcqSchema = new mongoose.Schema(
       default: 'manual',
     },
     sourceBookId: { type: mongoose.Schema.Types.ObjectId, ref: 'PdfBook', default: null },
+    importBatchId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ImportBatch',
+      default: null,
+      index: true,
+    },
   },
   { timestamps: true }
 );
