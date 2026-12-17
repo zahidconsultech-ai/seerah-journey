@@ -343,7 +343,10 @@ router.post('/books/:id/generate-mcqs', async (req, res) => {
 
     const pdfFile = await PdfFile.findOne({ bookId: book._id });
     if (!pdfFile || !pdfFile.data) {
-      return res.status(404).json({ message: 'PDF file binary is missing in database.' });
+      return res.status(404).json({
+        message:
+          'PDF binary is missing in MongoDB for this upload. Please delete and re-upload the PDF, then retry.',
+      });
     }
 
     const { text, numpages } = await extractTextFromPdfBuffer(pdfFile.data);
@@ -482,27 +485,66 @@ router.get('/mcqs/template', (req, res) => {
 const parseCsvBuffer = (buffer) =>
   new Promise((resolve, reject) => {
     const rows = [];
-    Readable.from(buffer)
-      .pipe(csvParser())
+    // Decode as UTF-8 and strip BOM so Urdu headers/text parse cleanly
+    const utf8Text = buffer.toString('utf8').replace(/^\uFEFF/, '');
+    Readable.from(utf8Text)
+      .pipe(
+        csvParser({
+          mapHeaders: ({ header }) =>
+            String(header || '')
+              .replace(/^\uFEFF/, '')
+              .trim()
+              .toLowerCase()
+              .replace(/[\s-]+/g, '_'),
+        })
+      )
       .on('data', (row) => rows.push(row))
       .on('end', () => resolve(rows))
       .on('error', (err) => reject(err));
   });
 
+const pickField = (row, candidates) => {
+  for (const key of candidates) {
+    const val = row[key];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      return String(val).trim();
+    }
+  }
+  return '';
+};
+
+const parseCorrectOptionIndex = (rawVal) => {
+  const str = String(rawVal ?? '').trim().toUpperCase();
+  if (['1', 'A'].includes(str)) return 0;
+  if (['2', 'B'].includes(str)) return 1;
+  if (['3', 'C'].includes(str)) return 2;
+  if (['4', 'D'].includes(str)) return 3;
+  return -1;
+};
+
 router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, res) => {
   try {
     if (!req.file || !req.file.buffer) {
-      return res.status(400).json({ message: 'Please upload an .xlsx or .csv file.' });
+      return res.status(400).json({
+        error: 'No file received. Please select an .xlsx or .csv file.',
+        message: 'No file received. Please select an .xlsx or .csv file.',
+      });
     }
 
     const { chapterId, defaultStatus = 'published' } = req.body;
     if (!chapterId) {
-      return res.status(400).json({ message: 'Please select a target chapter for import.' });
+      return res.status(400).json({
+        error: 'Please select a target chapter for import.',
+        message: 'Please select a target chapter for import.',
+      });
     }
 
     const chapter = await Chapter.findById(chapterId);
     if (!chapter) {
-      return res.status(404).json({ message: 'Target chapter not found.' });
+      return res.status(404).json({
+        error: 'Target chapter not found.',
+        message: 'Target chapter not found.',
+      });
     }
 
     const ext = path.extname(req.file.originalname).toLowerCase();
@@ -510,54 +552,87 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
     if (ext === '.csv') {
       rows = await parseCsvBuffer(req.file.buffer);
     } else {
-      const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
+      const workbook = XLSX.read(req.file.buffer, { type: 'buffer', codepage: 65001 });
       const firstSheet = workbook.SheetNames[0];
       rows = XLSX.utils.sheet_to_json(workbook.Sheets[firstSheet], { defval: '' });
     }
 
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({
+        error: 'The uploaded spreadsheet is empty or contains no data rows.',
+        message: 'The uploaded spreadsheet is empty or contains no data rows.',
+      });
+    }
+
     const validDocs = [];
     const errors = [];
+    const detectedHeaders = new Set();
 
     rows.forEach((rawRow, idx) => {
-      // Strip BOM from first key if present
       const row = {};
       for (const [k, v] of Object.entries(rawRow)) {
-        row[k.replace(/^\uFEFF/, '').trim()] = typeof v === 'string' ? v.trim() : v;
+        const cleanKey = String(k || '')
+          .replace(/^\uFEFF/, '')
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_');
+        if (cleanKey) detectedHeaders.add(cleanKey);
+        row[cleanKey] = typeof v === 'string' ? v.trim() : v;
       }
 
-      const qEn = row.question_en;
-      const qUr = row.question_ur || qEn;
-      const opts = [
-        { en: row.option1_en, ur: row.option1_ur || row.option1_en },
-        { en: row.option2_en, ur: row.option2_ur || row.option2_en },
-        { en: row.option3_en, ur: row.option3_ur || row.option3_en },
-        { en: row.option4_en, ur: row.option4_ur || row.option4_en },
-      ];
-      const correctOpt = Number(row.correct_option);
+      const qEn = pickField(row, ['question_en', 'question', 'question_english']);
+      const qUr = pickField(row, ['question_ur', 'question_urdu']) || qEn;
 
-      if (!qEn || opts.some((o) => !o.en) || !Number.isInteger(correctOpt) || correctOpt < 1 || correctOpt > 4) {
-        errors.push(`Row ${idx + 2}: Missing question, 4 options, or valid correct_option (1-4).`);
+      const opt1En = pickField(row, ['option1_en', 'option_1_en', 'option_a_en', 'option_a', 'option1', 'a']);
+      const opt1Ur = pickField(row, ['option1_ur', 'option_1_ur', 'option_a_ur']) || opt1En;
+      const opt2En = pickField(row, ['option2_en', 'option_2_en', 'option_b_en', 'option_b', 'option2', 'b']);
+      const opt2Ur = pickField(row, ['option2_ur', 'option_2_ur', 'option_b_ur']) || opt2En;
+      const opt3En = pickField(row, ['option3_en', 'option_3_en', 'option_c_en', 'option_c', 'option3', 'c']);
+      const opt3Ur = pickField(row, ['option3_ur', 'option_3_ur', 'option_c_ur']) || opt3En;
+      const opt4En = pickField(row, ['option4_en', 'option_4_en', 'option_d_en', 'option_d', 'option4', 'd']);
+      const opt4Ur = pickField(row, ['option4_ur', 'option_4_ur', 'option_d_ur']) || opt4En;
+
+      const opts = [
+        { en: opt1En, ur: opt1Ur },
+        { en: opt2En, ur: opt2Ur },
+        { en: opt3En, ur: opt3Ur },
+        { en: opt4En, ur: opt4Ur },
+      ];
+
+      const correctIdx = parseCorrectOptionIndex(
+        pickField(row, ['correct_option', 'correct_answer', 'correct', 'answer', 'correct_index'])
+      );
+
+      if (!qEn || opts.some((o) => !o.en) || correctIdx < 0 || correctIdx > 3) {
+        errors.push(
+          `Row ${idx + 2}: Missing question, 4 options, or valid correct_option (1-4 or A-D).`
+        );
         return;
       }
 
-      const difficulty = ['easy', 'medium', 'hard'].includes(String(row.difficulty).toLowerCase())
-        ? String(row.difficulty).toLowerCase()
-        : 'medium';
-      const status = ['draft', 'published'].includes(String(row.status).toLowerCase())
-        ? String(row.status).toLowerCase()
+      const rawDiff = pickField(row, ['difficulty', 'level']).toLowerCase();
+      const difficulty = ['easy', 'medium', 'hard'].includes(rawDiff) ? rawDiff : 'medium';
+
+      const rawStatus = pickField(row, ['status']).toLowerCase();
+      const status = ['draft', 'published'].includes(rawStatus)
+        ? rawStatus
         : defaultStatus === 'draft'
         ? 'draft'
         : 'published';
 
+      const expEn =
+        pickField(row, ['explanation_en', 'explanation', 'fact_en']) ||
+        'Authentic Seerah lesson.';
+      const expUr =
+        pickField(row, ['explanation_ur', 'explanation_urdu', 'fact_ur']) ||
+        'سیرتِ نبوی ﷺ کا مستند سبق۔';
+
       validDocs.push({
         chapterId: chapter._id,
-        question: { en: String(qEn), ur: String(qUr) },
-        options: opts.map((o) => ({ en: String(o.en), ur: String(o.ur) })),
-        correctIndex: correctOpt - 1,
-        explanation: {
-          en: String(row.explanation_en || 'Authentic Seerah lesson.'),
-          ur: String(row.explanation_ur || 'سیرتِ نبوی ﷺ کا مستند سبق۔'),
-        },
+        question: { en: qEn, ur: qUr },
+        options: opts,
+        correctIndex: correctIdx,
+        explanation: { en: expEn, ur: expUr },
         difficulty,
         xpValue: difficulty === 'hard' ? 30 : difficulty === 'easy' ? 15 : 20,
         status,
@@ -565,15 +640,37 @@ router.post('/mcqs/bulk-import', uploadSpreadsheet.single('file'), async (req, r
       });
     });
 
-    const inserted = validDocs.length > 0 ? await MCQ.insertMany(validDocs) : [];
+    if (validDocs.length === 0) {
+      const headerList = Array.from(detectedHeaders).slice(0, 12).join(', ') || 'none';
+      const msg = `No valid MCQs found (${errors.length} rows skipped). Detected columns: [${headerList}]. First issue: ${
+        errors[0] || 'Check template column headers.'
+      }`;
+      return res.status(400).json({
+        error: msg,
+        message: msg,
+        importedCount: 0,
+        skippedCount: errors.length,
+        errors: errors.slice(0, 10),
+      });
+    }
+
+    const inserted = await MCQ.insertMany(validDocs, { ordered: false });
+    const importedCount = inserted.length;
+    const message =
+      errors.length > 0
+        ? `Successfully imported ${importedCount} MCQs! (${errors.length} rows skipped.)`
+        : `Successfully imported ${importedCount} MCQs!`;
+
     res.status(201).json({
-      importedCount: inserted.length,
+      importedCount,
       skippedCount: errors.length,
+      message,
       errors: errors.slice(0, 10),
-      mcqs: inserted,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message || 'Bulk MCQ import failed' });
+    console.error('[Bulk Import Error]:', err);
+    const msg = err?.message || 'Bulk MCQ import failed. Please verify your file format.';
+    res.status(400).json({ error: msg, message: msg });
   }
 });
 

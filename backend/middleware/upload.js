@@ -33,5 +33,5 @@ const spreadsheetFilter = (_req, file, cb) => {
 export const uploadSpreadsheet = multer({
   storage: memoryStorage,
   fileFilter: spreadsheetFilter,
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: { fileSize: 4 * 1024 * 1024 }, // 4 MB cap for Vercel serverless body limits
 });
